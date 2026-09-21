@@ -729,6 +729,14 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         self.outbound.try_send((handle, pdu)).map_err(|_| Error::OutOfMemory)
     }
 
+    /// Send an outbound PDU, awaiting queue space instead of
+    /// dropping it when the queue is momentarily full. Used for the ATT
+    /// Exchange MTU response, which is protocol-critical: if dropped,
+    /// the central never completes the exchange and stays at default MTU 23.
+    pub(crate) async fn send_outbound(&self, handle: ConnHandle, pdu: Pdu<P::Packet>) {
+        self.outbound.send((handle, pdu)).await
+    }
+
     pub(crate) async fn outbound(&self) -> (ConnHandle, Pdu<P::Packet>) {
         self.outbound.receive().await
     }

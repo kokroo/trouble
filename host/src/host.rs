@@ -711,7 +711,17 @@ where
         true
     }
 
-    fn handle_acl(&self, acl: AclPacket<'_>, event_handler: &dyn EventHandler) -> Result<(), Error> {
+    /// Handle an incoming ACL packet.
+    ///
+    /// `pending_mtu_rsp` returns any ATT Exchange MTU response to the async caller
+    /// so it can be sent with back-pressure rather than dropped if the outbound
+    /// queue is momentarily full.
+    fn handle_acl(
+        &self,
+        acl: AclPacket<'_>,
+        event_handler: &dyn EventHandler,
+        pending_mtu_rsp: &mut Option<(ConnHandle, Pdu<P::Packet>)>,
+    ) -> Result<(), Error> {
         self.state.connections.received(acl.handle())?;
         let handle = acl.handle();
         let (header, pdu) = match acl.boundary_flag() {
@@ -912,10 +922,9 @@ where
                     w.write(rsp)?;
 
                     debug!("[host] agreed att MTU of {}", mtu);
-                    let len = w.len();
-                    self.state
-                        .connections
-                        .try_outbound(acl.handle(), Pdu::new(packet, len))?;
+                    // Hand the reply to the async caller so it is sent with back-pressure
+                    // and cannot be silently dropped.
+                    *pending_mtu_rsp = Some((acl.handle(), Pdu::new(packet, len)));
                 } else if let Ok(att::Att::Server(AttServer::Response(att::AttRsp::ExchangeMtu { mtu }))) = a {
                     debug!("[host] remote agreed att MTU of {}", mtu);
                     self.state.connections.exchange_att_mtu(acl.handle(), mtu);
@@ -1363,11 +1372,19 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
             // if elapsed >= 1 {
             //     trace!("[host] time since last poll was {} us", elapsed);
             // }
+            let mut pending_mtu_rsp: Option<(ConnHandle, Pdu<P::Packet>)> = None;
             let result = host.controller.read(&mut rx).await;
             // last = Instant::now();
             //        trace!("[host] polling took {} ms", (polled - started).as_millis());
             match result {
-                Ok(ControllerToHostPacket::Acl(acl)) => match host.handle_acl(acl, event_handler) {
+                Ok(ControllerToHostPacket::Acl(acl)) => match {
+                    let r = host.handle_acl(acl, event_handler, &mut pending_mtu_rsp);
+                    if let Some((h, pdu)) = pending_mtu_rsp.take() {
+                        // Back-pressured send of the ATT MTU Response.
+                        host.state.connections.send_outbound(h, pdu).await;
+                    }
+                    r
+                } {
                     Ok(_) => {}
                     Err(e) => {
                         warn!(
