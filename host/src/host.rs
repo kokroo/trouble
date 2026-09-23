@@ -1953,15 +1953,26 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                 Either5::First(request) => {
                     trace!("[host] poll disconnecting links");
                     match host.command(Disconnect::new(request.handle(), request.reason())).await {
-                        Ok(_) => {}
-                        Err(BleHostError::BleHost(Error::Hci(bt_hci::param::Error::UNKNOWN_CONN_IDENTIFIER))) => {}
-                        Err(BleHostError::BleHost(Error::NotFound)) => {}
-                        Err(BleHostError::BleHost(Error::Disconnected)) => {}
+                        Ok(_) => {
+                            request.confirm();
+                        }
+                        Err(BleHostError::BleHost(Error::Hci(bt_hci::param::Error::UNKNOWN_CONN_IDENTIFIER))) => {
+                            warn!("[host] disconnect returned UNKNOWN_CONN_IDENTIFIER for handle {:?}, marking disconnected immediately", request.handle());
+                            let _ = host.state.connections.disconnected(request.handle(), Status::UNSPECIFIED);
+                            let _ = host.state.channels.disconnected(request.handle());
+                        }
+                        Err(BleHostError::BleHost(Error::NotFound)) => {
+                            let _ = host.state.connections.disconnected(request.handle(), Status::UNSPECIFIED);
+                            let _ = host.state.channels.disconnected(request.handle());
+                        }
+                        Err(BleHostError::BleHost(Error::Disconnected)) => {
+                            let _ = host.state.connections.disconnected(request.handle(), Status::UNSPECIFIED);
+                            let _ = host.state.channels.disconnected(request.handle());
+                        }
                         Err(e) => {
                             return Err(e);
                         }
                     }
-                    request.confirm();
                 }
                 Either5::Second(request) => {
                     trace!("[host] poll disconnecting channels");

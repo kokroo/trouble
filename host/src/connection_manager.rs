@@ -474,13 +474,16 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
     }
 
     pub(crate) fn disconnected(&self, h: ConnHandle, reason: Status) -> Result<(), Error> {
-        for (idx, storage) in self.connections.borrow_mut().iter_mut().enumerate() {
+        let mut found = false;
+        for storage in self.connections.borrow_mut().iter_mut() {
             if h == storage.handle && storage.state != ConnectionState::Disconnected {
+                found = true;
                 storage.state = ConnectionState::Disconnected;
                 storage.reassembly.clear();
                 storage.acl_send_locked = false;
                 storage.link_credit_waker.wake();
                 storage.acl_send_lock_waker.wake();
+                storage.events.clear();
                 let _ = storage.events.try_send(ConnectionEvent::Disconnected { reason });
                 #[cfg(feature = "gatt")]
                 {
@@ -503,8 +506,10 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
                 #[cfg(feature = "att-queued-writes")]
                 storage.prepare_write.clear();
                 storage.l2cap_listening = false;
-                return Ok(());
             }
+        }
+        if found {
+            return Ok(());
         }
         warn!("[link][disconnect] connection handle {:?} not found", h);
         Err(Error::NotFound)
@@ -538,6 +543,45 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         let mut state = self.state.borrow_mut();
         let default_credits = state.default_link_credits;
         let default_att_mtu = self.default_att_mtu();
+
+        // Stale handle reclamation: if any existing entry still holds `handle`
+        // in a non-Disconnected state, the controller has reassigned `handle` to
+        // this new connection while the old slot's disconnect was lost/aliased.
+        // Force the stale entry to Disconnected so handle aliasing cannot occur.
+        for storage in self.connections.borrow_mut().iter_mut() {
+            if storage.handle == handle && storage.state != ConnectionState::Disconnected {
+                warn!("[link][connect] handle {:?} was still held in state {:?}, forcing Disconnected", handle, storage.state);
+                storage.state = ConnectionState::Disconnected;
+                storage.reassembly.clear();
+                storage.acl_send_locked = false;
+                storage.link_credit_waker.wake();
+                storage.acl_send_lock_waker.wake();
+                storage.events.clear();
+                let _ = storage.events.try_send(ConnectionEvent::Disconnected { reason: Status::UNSPECIFIED });
+                #[cfg(feature = "gatt")]
+                {
+                    storage.gatt.clear();
+                    storage.gatt_client.clear();
+                    storage.gatt_client_waker.wake();
+                    storage.indication_in_flight = false;
+                    storage.indication_cfm_received = false;
+                    storage.indication_slot_waker.wake();
+                    storage.indication_cfm_waker.wake();
+                }
+                #[cfg(feature = "connection-metrics")]
+                storage.metrics.reset();
+                #[cfg(feature = "security")]
+                {
+                    storage.security_level = SecurityLevel::NoEncryption;
+                    storage.bondable = false;
+                    self.security_manager.disconnect(storage);
+                }
+                #[cfg(feature = "att-queued-writes")]
+                storage.prepare_write.clear();
+                storage.l2cap_listening = false;
+            }
+        }
+
         for (idx, storage) in self.connections.borrow_mut().iter_mut().enumerate() {
             if ConnectionState::Disconnected == storage.state && storage.refcount == 0 {
                 storage.events.clear();
